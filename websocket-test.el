@@ -534,6 +534,69 @@
       (websocket-outer-filter fake-ws "Sec-websocket-Protocol: websocket\r\n")
       (websocket-outer-filter fake-ws "Sec-WebSocket-Accept: 17hG/VoPPd14L9xPSI7LtEr7PQc=\r\n\r\n"))))
 
+(ert-deftest websocket-process-input-large-frame-in-chunks ()
+  "A large frame split into 1-byte chunks is delivered intact."
+  (dolist (mask '(nil t))
+    (let* ((payload (make-string 2000 ?a))
+           (frame (websocket-encode-frame
+                   (make-websocket-frame :opcode 'text :payload payload
+                                         :completep t)
+                   mask))
+           (ws (websocket-inner-create :conn t :url t :accept-string t))
+           (received nil))
+      (setf (websocket-ready-state ws) 'open)
+      (setf (websocket-on-message ws)
+            (lambda (_ws frame)
+              (setq received (websocket-frame-text frame))))
+      (dotimes (i (length frame))
+        (websocket-process-input-on-open-ws ws (substring frame i (1+ i))))
+      (should (equal payload received))
+      (should-not (websocket-inflight-input ws))
+      (should (= 0 (websocket-inflight-length ws))))))
+
+(ert-deftest websocket-process-input-mixed-frames ()
+  "Several frames and a partial frame can arrive in arbitrary chunks."
+  (let* ((ws (websocket-inner-create :conn t :url t :accept-string t))
+         (received nil)
+         (f1 (websocket-encode-frame
+              (make-websocket-frame :opcode 'text :payload "one" :completep t)
+              nil))
+         (f2 (websocket-encode-frame
+              (make-websocket-frame :opcode 'text :payload "two" :completep t)
+              nil))
+         (f3 (websocket-encode-frame
+              (make-websocket-frame :opcode 'text :payload "three" :completep t)
+              nil)))
+    (setf (websocket-ready-state ws) 'open)
+    (setf (websocket-on-message ws)
+          (lambda (_ws frame) (push (websocket-frame-text frame) received)))
+    ;; One complete frame, then part of the next.
+    (websocket-process-input-on-open-ws ws (concat f1 (substring f2 0 3)))
+    (should (equal '("one") received))
+    ;; Finish the second frame and add all of the third.
+    (websocket-process-input-on-open-ws ws (concat (substring f2 3) f3))
+    (should (equal '("three" "two" "one") received))))
+
+(ert-deftest websocket-process-input-joins-once-per-frame ()
+  "Buffered chunks are joined once per frame, not once per chunk."
+  (let* ((payload (make-string 500 ?a))
+         (frame (websocket-encode-frame
+                 (make-websocket-frame :opcode 'text :payload payload
+                                       :completep t)
+                 nil))
+         (ws (websocket-inner-create :conn t :url t :accept-string t))
+         (joins 0)
+         (original (symbol-function 'websocket--inflight-text)))
+    (setf (websocket-ready-state ws) 'open)
+    (setf (websocket-on-message ws) (lambda (_ws _frame) nil))
+    (cl-letf (((symbol-function 'websocket--inflight-text)
+               (lambda (websocket)
+                 (cl-incf joins)
+                 (funcall original websocket))))
+      (dotimes (i (length frame))
+        (websocket-process-input-on-open-ws ws (substring frame i (1+ i)))))
+    (should (= 1 joins))))
+
 (ert-deftest websocket-send-text ()
   (cl-letf (((symbol-function 'websocket-send)
              (lambda (_ws frame)
