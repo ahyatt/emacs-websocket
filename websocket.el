@@ -100,7 +100,10 @@ same for the protocols."
   server-conn
   origin
   accept-string
-  (inflight-input nil))
+  (inflight-input nil)
+  (inflight-chunks nil)
+  (inflight-length 0)
+  (inflight-prefix ""))
 
 (defvar websocket-version "1.12"
   "Version numbers of this version of websocket.el.")
@@ -530,20 +533,61 @@ has connection termination."
            (lambda () (delete-process (websocket-conn websocket))))
           (t (lambda ())))))
 
+(defconst websocket--max-frame-header-length 14
+  "Maximum length in bytes of a WebSocket frame header.
+Header is 2 bytes, an 8-byte payload length, and a 4-byte masking key.")
+
+(defun websocket--inflight-add (websocket text)
+  "Add TEXT to WEBSOCKET's buffered input, without copying the buffer."
+  (push text (websocket-inflight-chunks websocket))
+  (cl-incf (websocket-inflight-length websocket) (length text))
+  (let ((missing (- websocket--max-frame-header-length
+                    (length (websocket-inflight-prefix websocket)))))
+    (when (> missing 0)
+      (setf (websocket-inflight-prefix websocket)
+            (concat (websocket-inflight-prefix websocket)
+                    (substring text 0 (min missing (length text))))))))
+
+(defun websocket--inflight-text (websocket)
+  "Return WEBSOCKET's buffered input as one string and clear the buffer."
+  (prog1 (apply #'concat (nreverse (websocket-inflight-chunks websocket)))
+    (setf (websocket-inflight-chunks websocket) nil
+          (websocket-inflight-length websocket) 0
+          (websocket-inflight-prefix websocket) "")))
+
+(defun websocket--inflight-frame-length (websocket)
+  "Return the total byte length of WEBSOCKET's first buffered frame.
+Return nil if the header is incomplete."
+  (let ((prefix (websocket-inflight-prefix websocket)))
+    (when (>= (length prefix) 2)
+      (let ((payload-len (catch 'websocket-incomplete-frame
+                           (websocket-get-payload-len (substring prefix 1)))))
+        (when payload-len
+          (+ 1 (car payload-len) (cdr payload-len)
+             (if (/= 0 (logand 128 (aref prefix 1))) 4 0)))))))
+
+(defun websocket--inflight-complete-frame-p (websocket)
+  "Return non-nil if buffered input from WEBSOCKET is a complete frame."
+  (let ((size (websocket--inflight-frame-length websocket)))
+    (and size (>= (websocket-inflight-length websocket) size))))
+
 (defun websocket-process-input-on-open-ws (websocket text)
-  "This handles input processing for both the client and server filters."
-  (let ((current-frame)
-        (processing-queue)
-        (start-point 0))
-    (while (setq current-frame (websocket-read-frame
-                                (substring text start-point)))
-      (push (websocket-process-frame websocket current-frame) processing-queue)
-      (cl-incf start-point (websocket-frame-length current-frame)))
-    (when (> (length text) start-point)
-      (setf (websocket-inflight-input websocket)
-            (substring text start-point)))
-    (dolist (to-process (nreverse processing-queue))
-      (funcall to-process))))
+  "Handle input processing of TEXT on WEBSOCKET for client and server filters."
+  (websocket--inflight-add websocket text)
+  ;; Join buffered chunks once a whole frame has arrived
+  (when (websocket--inflight-complete-frame-p websocket)
+    (let ((text (websocket--inflight-text websocket))
+          (current-frame)
+          (processing-queue)
+          (start-point 0))
+      (while (setq current-frame (websocket-read-frame
+                                  (substring text start-point)))
+        (push (websocket-process-frame websocket current-frame) processing-queue)
+        (cl-incf start-point (websocket-frame-length current-frame)))
+      (when (> (length text) start-point)
+        (websocket--inflight-add websocket (substring text start-point)))
+      (dolist (to-process (nreverse processing-queue))
+        (funcall to-process)))))
 
 (defun websocket-send-text (websocket text)
   "To the WEBSOCKET, send TEXT as a complete frame."
